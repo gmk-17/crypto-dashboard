@@ -113,6 +113,7 @@ footer{color:var(--dim);font-size:11px;padding:18px 14px 30px;text-align:center;
       <button class="tab" role="tab" id="t4" aria-selected="false" onclick="showPage(4)">Arb</button>
       <button class="tab" role="tab" id="t5" aria-selected="false" onclick="showPage(5)">Revenue</button>
       <button class="tab" role="tab" id="t6" aria-selected="false" onclick="showPage(6)">Valuation</button>
+      <button class="tab" role="tab" id="t7" aria-selected="false" onclick="showPage(7)">Whales</button>
     </div>
     <button class="btn" id="refresh" onclick="boot(true)">Refresh</button>
   </div>
@@ -124,9 +125,10 @@ footer{color:var(--dim);font-size:11px;padding:18px 14px 30px;text-align:center;
   <section class="page" id="page4" hidden></section>
   <section class="page" id="page5" hidden></section>
   <section class="page" id="page6" hidden></section>
+  <section class="page" id="page7" hidden></section>
 </main>
 <footer>
-  Sources: CoinGecko · Binance · DefiLlama · Coin Metrics Community · Dune (optional)<br>
+  Sources: CoinGecko · Binance · DefiLlama · Coin Metrics Community · blockchain.info · Blockscout · Dune (optional)<br>
   Single file, no server. All data fetched live in your browser.
 </footer>
 <script>
@@ -147,7 +149,7 @@ const CACHE_VER=5, CK='cdc'+CACHE_VER+':';
 const mem=new Map();
 /* drop caches written by any earlier version, plus the legacy un-versioned
    cd: cache keys. cd:dune / cd:duneq / cd:page are settings, not cache. */
-const KEEP=new Set(['cd:dune','cd:duneq','cd:page']);
+const KEEP=new Set(['cd:dune','cd:duneq','cd:page','cd:whales']);
 try{ Object.keys(localStorage)
   .filter(k=>(/^cdc\d+:/.test(k)&&!k.startsWith(CK))
           || (k.startsWith('cd:')&&!KEEP.has(k)))
@@ -293,7 +295,7 @@ function plotBase(el,extra={}){
     style:{background:'transparent',color:css('--mut'),fontSize:isNarrow()?'10px':'11px'},
   },extra);
 }
-const PAGES=[1,2,3,4,5,6];
+const PAGES=[1,2,3,4,5,6,7];
 function showPage(n){
   for(const i of PAGES){
     document.getElementById('page'+i).hidden=n!==i;
@@ -306,6 +308,7 @@ function showPage(n){
   if(n===4) page4Lazy();
   if(n===5) page5Lazy();
   if(n===6) page6Lazy();
+  if(n===7) page7Lazy();
   requestAnimationFrame(()=>requestAnimationFrame(redrawVisible));
 }
 </script>
@@ -1774,6 +1777,401 @@ function sortVal(k){
 }
 
 /* ============================================================
+   PAGE 7 — whale wallets, and the coins attributed to Satoshi
+   ============================================================ */
+/* BTC: there is no free CORS rich list (BitInfoCharts sits behind a Cloudflare
+   challenge, Blockchair's keyless tier blacklists by IP), so the BTC whales are
+   a CURATED list of attributed addresses — attribution checked 2026-12-05
+   against public reporting (Arkham / The Block / CryptoSlate) — whose balances
+   and recent transactions come live from ONE blockchain.info multiaddr call.
+   ETH: Blockscout's /addresses IS a live rich list, labels included, CORS *.
+   Satoshi: the Patoshi-pattern dataset (Lerner's pattern, block list curated by
+   Jameson Lopp; pubkeys extracted by bensig/patoshi-addresses), pinned to a
+   commit so it cannot change under us. The coinbases are P2PK, so each pubkey
+   is turned into its 1… address in the browser (sha256 + ripemd160) and the
+   21,953 balances are read 400 at a time from blockchain.info — ~55 calls,
+   ~75 s. The result (not the 22k addresses) is cached 6h and survives a forced
+   refresh. */
+const BCI='https://blockchain.info', BSC='https://eth.blockscout.com/api/v2';
+const PATOSHI_CSV='https://raw.githubusercontent.com/bensig/patoshi-addresses/'
+  +'414637ce52aa4819926bf1934b2235ed182a0280/patoshi_pubkeys_COMPLETE.csv';
+const PATOSHI_TTL=6*HOUR, PATOSHI_BATCH=400;
+/* Patoshi addresses already spent from on 2026-12-05 (block 9's 10 BTC to Hal
+   Finney is among them). A move OUTSIDE this list is news; these are not. */
+const PATOSHI_BASELINE_DATE='2026-12-05';
+const PATOSHI_MOVED=new Set(["1Jhk2DHosaaZx1E4CbnTGcKM7FC88YHYv9","12cbQLTFMXRnSzktFkuoG3eHoMeFtpTu3S",
+ "1CPoDZcupzrLJCPvPovsyQJCgSjgwzHocD","1GEhNKRWcePnKDhAieuAAcW6FkwDNZqKX7","1PXE4BdHzyZ4NrT9Qi5GciqbwqLFUQ3XN4",
+ "17XkimQmRsEnbus5Nuj8uZ6XDFzyB8LcDk","1M7EFYL39BSxuHWmzTMpamyDZ3j2yAbmvK","14pJ6BfHiPdYK6D7YMrqTJc6Y4KeXgRA8c",
+ "1NsJZkxwgNgPGD6FNBoEV6oogFTk8KYmVF","1AfRNhdvL5zYL1FTxM9mHyYnHuHK4TpLYh","1MaAXfrjTfhKeAHNpc7gkNPBqLauLbqudT",
+ "1hMCbF6WFFYdiuMj117Qi8L3a9Ry1VfVy","1Fq4CpjZRVqcLp5GpFknJYzbTKUmTHYt8Q","1JquTndL9WWPBmR7p1L2gFvCmBoziJBb1C",
+ "16aUfw99Gk9oZvSdpr57hZkg6LsTwGxCzv","1E4Fum3h8zVujmMLud3NveR4VawBv9EKRB","1KfBqWsDJgNexnhDJnmRpbRyGybtR4rMJS",
+ "1GRWmRtp4Z1bKX6wV63McC87N1WvKLL97R","18j6GbP6niGKFk3XXaXQVn9FJ9wRwncueR","16pLdM4yWFkW4XSGJv5RT9HzL7J8bUapjM",
+ "15MqTzMU1WxUNp1r1JEpEa1kFFKF8t7bRq","1QEpr5PPzqM7L5U7VJ5RoTNDxpDfxeothP","18qwCoKsfQY6tVrLpcS3rEaAYxdLyf7o5k",
+ "1QF6wtRo3viaqtsD7vyzqeD4d6RLCpLS59","1CBrNqpBZbqUFDxJeXbG3e4a5Ftx3ifXsF","1jQAdWcgwXsTab8BnNSCighRDsDubpzg3",
+ "1J52JtPqNzfMSPfhB192ZHERuNPksaWtg7","1K7fCf5bHvL373jziXf888KLDRdGL2vPHo","13qKPs5oZKWvyndFfJ1mHHSLNVNmp9VVcv",
+ "1FGdamxhFGTJ81z44LWzttSHkPvsBHNfck","1PTGTPAF7JRq5EebK2phRFGXuzNA5UDQyD","1EFg4D7tj7rkkH4F5MNRDDZSbnRhbXbHNJ"]);
+const BTC_WHALES=[
+  {a:'34xp4vRoCGJym3xR7yCVPFHoCNxv4Twseo',l:'Binance cold wallet',k:'exchange'},
+  {a:'3M219KR5vEneNb47ewrPfWyb5jQ2DjxRP6',l:'Binance cold wallet 2',k:'exchange'},
+  {a:'bc1qgdjqv0av3q56jvd82tkdjpy7gdp9ut8tlqmgrpmv24sq90ecnvqqjwvw97',l:'Bitfinex cold wallet',k:'exchange'},
+  {a:'bc1ql49ydapnjafl5t2cp9zqpjwe6pdgmxy98859v2',l:'Robinhood (attributed)',k:'exchange'},
+  {a:'bc1qjasf9z3h7w3jspkhtgatgpyvvzgpa2wwd2lr0eh5tx44reyn2k7sfc27a4',l:'Tether BTC reserve',k:'company'},
+  {a:'1FeexV6bAHb8ybZjqQMjJrcCrHGW9sb6uF',l:'Mt. Gox 2011 hack',k:'dormant'},
+  {a:'bc1qa5wkgaew2dkv56kfvj49j0av5nml45x9ek9hz6',l:'US Government (Silk Road seizure)',k:'government'}];
+/* Kept out of the multiaddr call: thousands of dust "tributes" to these two
+   would fill its 100-transaction window and push the whales' moves out. */
+const SAT_FAMOUS=[{a:'1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa',l:'Genesis block address'},
+  {a:'12cbQLTFMXRnSzktFkuoG3eHoMeFtpTu3S',l:'Block 9 (sent 10 BTC to Hal Finney)'}];
+const loadSatFamous=f=>cache('satfamous',async()=>{
+  const d=await jget(`${BCI}/balance?cors=true&active=${SAT_FAMOUS.map(x=>x.a).join('|')}`);
+  return SAT_FAMOUS.map(x=>({...x,b:d[x.a]?.final_balance/1e8,n:d[x.a]?.n_tx}));
+},f,30*60*1000);
+const WHALE_MIN_MOVE=1;   /* BTC: smaller net changes are dust, not whale moves */
+
+/* ---- watchlist: user addresses, a setting (kept by the cache sweep) ---- */
+const WKEY='cd:whales';
+const wlGet=()=>{try{return JSON.parse(localStorage.getItem(WKEY)||'[]')}catch{return[]}};
+const wlSet=v=>{try{localStorage.setItem(WKEY,JSON.stringify(v))}catch{}};
+const chainOf=a=>/^0x[0-9a-fA-F]{40}$/.test(a)?'eth'
+  :/^(bc1[02-9ac-hj-np-z]{11,71}|[13][1-9A-HJ-NP-Za-km-z]{25,34})$/.test(a)?'btc':null;
+
+/* ---- ripemd160 (WebCrypto has sha256 but not this) ---- */
+const RMD=(()=>{
+  const zl=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,7,4,13,1,10,6,15,3,12,0,9,5,2,14,11,8,
+    3,10,14,4,9,15,8,1,2,7,0,6,13,11,5,12,1,9,11,10,0,8,12,4,13,3,7,15,14,5,6,2,
+    4,0,5,9,7,12,2,10,14,1,3,8,11,6,15,13];
+  const zr=[5,14,7,0,9,2,11,4,13,6,15,8,1,10,3,12,6,11,3,7,0,13,5,10,14,15,8,12,4,9,1,2,
+    15,5,1,3,7,14,6,9,11,8,12,2,10,0,4,13,8,6,4,1,3,11,15,0,5,12,2,13,9,7,10,14,
+    12,15,10,4,1,5,8,7,6,2,13,14,0,3,9,11];
+  const sl=[11,14,15,12,5,8,7,9,11,13,14,15,6,7,9,8,7,6,8,13,11,9,7,15,7,12,15,9,11,7,13,12,
+    11,13,6,7,14,9,13,15,14,8,13,6,5,12,7,5,11,12,14,15,14,15,9,8,9,14,5,6,8,6,5,12,
+    9,15,5,11,6,8,13,12,5,12,13,14,11,8,5,6];
+  const sr=[8,9,9,11,13,15,15,5,7,7,8,11,14,14,12,6,9,13,15,7,12,8,9,11,7,7,12,7,6,15,13,11,
+    9,7,15,11,8,6,6,14,12,13,5,14,13,13,7,5,15,5,8,11,14,14,6,14,6,9,12,9,12,5,15,8,
+    8,5,12,9,12,5,14,6,8,13,6,5,15,13,11,11];
+  const KL=[0,0x5a827999,0x6ed9eba1,0x8f1bbcdc,0xa953fd4e], KR=[0x50a28be6,0x5c4dd124,0x6d703ef3,0x7a6d76e9,0];
+  const f=(j,x,y,z)=>j<16?x^y^z:j<32?(x&y)|(~x&z):j<48?(x|~y)^z:j<64?(x&z)|(y&~z):x^(y|~z);
+  const rl=(x,n)=>(x<<n)|(x>>>(32-n));
+  return m=>{
+    const n=m.length, L=((n+8)>>6)+1<<6, b=new Uint8Array(L);
+    b.set(m); b[n]=0x80;
+    const dv=new DataView(b.buffer); dv.setUint32(L-8,n*8,true); dv.setUint32(L-4,Math.floor(n/0x20000000),true);
+    let h0=0x67452301,h1=0xefcdab89,h2=0x98badcfe,h3=0x10325476,h4=0xc3d2e1f0;
+    const X=new Array(16);
+    for(let o=0;o<L;o+=64){
+      for(let i=0;i<16;i++) X[i]=dv.getUint32(o+i*4,true);
+      let al=h0,bl=h1,cl=h2,dl=h3,el=h4, ar=h0,br=h1,cr=h2,dr=h3,er=h4,t;
+      for(let j=0;j<80;j++){
+        t=(rl((al+f(j,bl,cl,dl)+X[zl[j]]+KL[j>>4])|0,sl[j])+el)|0;
+        al=el; el=dl; dl=rl(cl,10); cl=bl; bl=t;
+        t=(rl((ar+f(79-j,br,cr,dr)+X[zr[j]]+KR[j>>4])|0,sr[j])+er)|0;
+        ar=er; er=dr; dr=rl(cr,10); cr=br; br=t;
+      }
+      t=(h1+cl+dr)|0; h1=(h2+dl+er)|0; h2=(h3+el+ar)|0; h3=(h4+al+br)|0; h4=(h0+bl+cr)|0; h0=t;
+    }
+    const out=new Uint8Array(20), ov=new DataView(out.buffer);
+    [h0,h1,h2,h3,h4].forEach((h,i)=>ov.setUint32(i*4,h,true));
+    return out;
+  };
+})();
+const B58='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function b58(bytes){
+  let n=0n; for(const x of bytes) n=n*256n+BigInt(x);
+  let s=''; while(n>0n){ s=B58[Number(n%58n)]+s; n/=58n; }
+  for(const x of bytes){ if(x) break; s='1'+s; }
+  return s;
+}
+const sha=async b=>new Uint8Array(await crypto.subtle.digest('SHA-256',b));
+const hex2u8=h=>{const u=new Uint8Array(h.length/2);for(let i=0;i<u.length;i++)u[i]=parseInt(h.substr(i*2,2),16);return u;};
+async function p2pkh(pubHex){
+  const p=new Uint8Array(21); p.set(RMD(await sha(hex2u8(pubHex))),1);
+  const c=await sha(await sha(p)), full=new Uint8Array(25);
+  full.set(p); full.set(c.subarray(0,4),21);
+  return b58(full);
+}
+
+/* ---- Patoshi scan ---- */
+let PATOSHI_RUN=null;
+function scanPatoshi(force,onProg){
+  if(PATOSHI_RUN) return PATOSHI_RUN;
+  PATOSHI_RUN=cache('patoshi',async()=>{
+    onProg?.('Downloading the Patoshi block list (1.7 MB)…',0);
+    const r=await fetch(PATOSHI_CSV); if(!r.ok) throw new Error('Patoshi list HTTP '+r.status);
+    const lines=(await r.text()).trim().split('\n').slice(1);
+    const rows=[];
+    for(let i=0;i<lines.length;i++){
+      const [h,,pk,amt]=lines[i].split(',');
+      rows.push({h:+h,amt:+amt,a:await p2pkh(pk)});
+      if(i%2000===0){ onProg?.('Deriving addresses from public keys…',i/lines.length*.1); await sleep(0); }
+    }
+    /* self-check: block 9 is the one whose coins went to Hal Finney */
+    if(rows.find(x=>x.h===9)?.a!=='12cbQLTFMXRnSzktFkuoG3eHoMeFtpTu3S')
+      throw new Error('address derivation self-check failed');
+    let total=0, unspent=0, unspentBtc=0; const moved=[];
+    const bucket=new Map();
+    for(let i=0;i<rows.length;i+=PATOSHI_BATCH){
+      const part=rows.slice(i,i+PATOSHI_BATCH);
+      const d=await jget(`${BCI}/balance?cors=true&active=${part.map(x=>x.a).join('|')}`,{timeout:60000});
+      for(const x of part){
+        const v=d[x.a]; if(!v) throw new Error('missing balance for '+x.a);
+        const bal=v.final_balance/1e8, spent=(v.total_received-v.final_balance)/1e8;
+        total+=bal;
+        const k=Math.floor(x.h/2500)*2500, bk=bucket.get(k)||{h:k,still:0,gone:0};
+        if(spent>=1){ moved.push({a:x.a,h:x.h,bal,spent,n:v.n_tx,isNew:!PATOSHI_MOVED.has(x.a)}); bk.gone+=x.amt; }
+        else { unspent++; unspentBtc+=x.amt; bk.still+=x.amt; }
+        bucket.set(k,bk);
+      }
+      onProg?.(`Reading balances ${Math.min(i+PATOSHI_BATCH,rows.length).toLocaleString('en-US')} / ${rows.length.toLocaleString('en-US')}…`,
+        .1+.9*(i+PATOSHI_BATCH)/rows.length);
+      await sleep(300);
+    }
+    return {t:Date.now(), n:rows.length, mined:rows.reduce((s,x)=>s+x.amt,0), total, unspent, unspentBtc,
+      moved:moved.sort((a,b)=>a.h-b.h), buckets:[...bucket.values()].sort((a,b)=>a.h-b.h)};
+  },force,PATOSHI_TTL).finally(()=>{PATOSHI_RUN=null;});
+  return PATOSHI_RUN;
+}
+
+/* ---- BTC whales: balances + recent transactions, one call ---- */
+const loadBtcWhales=(list,f)=>cache('btcwh:'+list.map(x=>x.a.slice(-5)).join(''),async()=>{
+  const d=await jget(`${BCI}/multiaddr?cors=true&n=100&active=${list.map(x=>x.a).join('|')}`,{timeout:60000});
+  const bal=Object.fromEntries((d.addresses||[]).map(a=>[a.address,{b:a.final_balance/1e8,n:a.n_tx,
+    rx:a.total_received/1e8,tx:a.total_sent/1e8}]));
+  const mine=new Set(list.map(x=>x.a)), moves=[];
+  for(const t of d.txs||[]){
+    const net=new Map();
+    for(const i of t.inputs||[]){ const a=i.prev_out?.addr; if(mine.has(a)) net.set(a,(net.get(a)||0)-i.prev_out.value); }
+    for(const o of t.out||[]){ if(mine.has(o.addr)) net.set(o.addr,(net.get(o.addr)||0)+o.value); }
+    for(const [a,v] of net) if(Math.abs(v)>=WHALE_MIN_MOVE*1e8) moves.push({a,v:v/1e8,t:(t.time||0)*1000,h:t.hash,conf:t.block_height!=null});
+  }
+  return {bal,moves:moves.sort((a,b)=>b.t-a.t)};
+},f,5*60*1000);
+
+/* ---- ETH whales: Blockscout rich list (2 pages of 50) ---- */
+const loadEthRich=f=>cache('ethrich',async()=>{
+  const items=[]; let q='', supply=null, rate=null;
+  for(let p=0;p<2;p++){
+    const d=await jget(`${BSC}/addresses${q}`,{timeout:45000});
+    items.push(...d.items); supply=+d.total_supply||supply; rate=+d.exchange_rate||rate;
+    if(!d.next_page_params) break;
+    q='?'+new URLSearchParams(d.next_page_params).toString();
+  }
+  return {supply, rate, rows:items.map(a=>{
+    const tags=(a.metadata?.tags||[]).map(t=>t.name).filter(Boolean);
+    const label=tags.find(t=>/:|\s/.test(t)&&!/^(note_|HOT WALLET$|Exchange$|Cold Wallet$|Smart Contract$|Bridge$)/i.test(t))
+      ||a.name||tags[0]||'';
+    return {a:a.hash, b:Number(BigInt(a.coin_balance||'0')/10n**14n)/1e4, label,
+      contract:!!a.is_contract, n:+a.transactions_count||null};
+  })};
+},f,10*60*1000);
+const loadEthOne=(a,f)=>cache('ethone:'+a.toLowerCase(),async()=>{
+  const d=await jget(`${BSC}/addresses/${a}`,{timeout:30000});
+  const tags=(d.metadata?.tags||[]).map(t=>t.name);
+  return {a:d.hash, b:Number(BigInt(d.coin_balance||'0')/10n**14n)/1e4, label:tags[0]||d.name||'', contract:!!d.is_contract};
+},f,10*60*1000);
+const loadSpot=f=>cache('spotbe',async()=>{
+  const t=await jget(`${BN}/ticker/price?symbols=${encodeURIComponent('["BTCUSDT","ETHUSDT"]')}`);
+  const m=Object.fromEntries(t.map(x=>[x.symbol,+x.price]));
+  return {btc:m.BTCUSDT, eth:m.ETHUSDT};
+},f,60*1000);
+
+const short=a=>a.length>20?a.slice(0,8)+'…'+a.slice(-6):a;
+const btcf=v=>v==null||!isFinite(v)?'—':Math.abs(v)>=100?Math.round(v).toLocaleString('en-US'):v.toLocaleString('en-US',{maximumFractionDigits:2});
+const ago=t=>{const s=(Date.now()-t)/1000; return s<3600?Math.max(1,Math.round(s/60))+'m ago'
+  :s<86400?Math.round(s/3600)+'h ago':Math.round(s/86400)+'d ago';};
+const KIND_PILL={exchange:'exchange',company:'company',dormant:'dormant',government:'government',satoshi:'satoshi',mine:'watchlist'};
+
+let p7done=false, P7TOK=0;
+function page7Lazy(){ if(!p7done){ p7done=true; page7(false); } }
+
+async function page7(force){
+  /* page7 can be re-entered (boot after a lazy open, a watchlist edit) while an
+     earlier run is still awaiting; a stale run must not write into the new DOM. */
+  const tok=++P7TOK, stale=()=>tok!==P7TOK;
+  const host=document.getElementById('page7');
+  host.innerHTML=`<div class="tiles" id="p7tiles"></div>
+    <div class="panel wide" id="p7sat"></div>
+    <div class="grid" id="p7grid" style="margin-top:12px"></div>
+    <div class="panel wide" id="p7btc" style="margin-top:12px"></div>
+    <div class="panel wide" id="p7moves" style="margin-top:12px"></div>
+    <div class="panel wide" id="p7eth" style="margin-top:12px"></div>
+    <div class="panel wide" id="p7wl" style="margin-top:12px"></div>`;
+  const tiles=document.getElementById('p7tiles');
+  const slot=k=>{const e=document.createElement('div');e.className='tile';
+    e.innerHTML=`<div class="k">${k}</div><div class="v">…</div><div class="s"></div>`;
+    tiles.appendChild(e);
+    return (v,sub,c)=>{e.querySelector('.v').textContent=v;
+      const se=e.querySelector('.s'); se.textContent=sub||''; se.className='s '+(c||'');};};
+  const tSat=slot('Satoshi (Patoshi) BTC'), tSatUsd=slot('Satoshi stash, USD'),
+        tUntouched=slot('Untouched coinbases'), tAlert=slot('New Satoshi moves'),
+        tBtcW=slot('Tracked BTC whales'), tEthW=slot('ETH top 100, ex-contracts');
+
+  /* ---- watchlist editor ---- */
+  const wl=wlGet();
+  document.getElementById('p7wl').innerHTML=`<div class="ph"><h3>My watchlist</h3><span class="src">saved in this browser</span></div>
+    <p class="sub">Add any BTC or ETH address to track it alongside the whales. BTC entries join the balance table and the movement feed; ETH entries the ETH table.</p>
+    <div class="frm"><div class="fld" style="flex:3"><label>Address</label><input id="wlA" placeholder="bc1… / 1… / 3… / 0x…" autocomplete="off" spellcheck="false"></div>
+      <div class="fld"><label>Label</label><input id="wlL" placeholder="e.g. MicroStrategy?" autocomplete="off"></div>
+      <button class="btn" onclick="wlAdd()">Add</button></div>
+    <div id="wlList">${wl.length?wl.map((w,i)=>`<span class="pill" style="margin:0 6px 6px 0">${w.c.toUpperCase()} · ${esc(w.l||short(w.a))}
+       <a href="#" onclick="wlDel(${i});return false" style="color:var(--down);text-decoration:none;margin-left:4px">×</a></span>`).join('')
+      :'<span class="na" style="font-size:12px">Empty.</span>'}</div>`;
+
+  let px={btc:null,eth:null};
+
+  /* ---- Satoshi ---- */
+  const sat=document.getElementById('p7sat');
+  sat.innerHTML=`<div class="ph"><h3>Satoshi Nakamoto — Patoshi-pattern coins</h3>
+      <span class="src">Lopp/Lerner dataset · blockchain.info</span></div>
+    <p class="sub">21,953 blocks (3 – 49,973, 2009–10) whose nonce/extranonce pattern Sergio Lerner tied to a
+      single early miner widely believed to be Satoshi. Every coinbase output is checked live. "Moved"
+      means at least 1 BTC has left the address. The ${PATOSHI_MOVED.size} addresses already spent on
+      ${PATOSHI_BASELINE_DATE} are the baseline; anything beyond them is flagged red. Attribution is
+      statistical, not cryptographic proof. Arkham's Satoshi entity (~1.096M BTC) uses the same pattern.</p>
+    <div id="p7famous" style="font-size:12px;color:var(--mut);margin:0 0 8px"></div>
+    <div id="p7satbody"><div class="skel" style="height:60px"></div></div>
+    <div style="margin-top:8px"><button class="btn" id="p7rescan">Re-scan all 21,953 now</button>
+      <span id="p7scanstamp" style="font-size:11px;color:var(--dim);margin-left:8px"></span></div>`;
+  const pBuck=panel(document.getElementById('p7grid'),{title:'Patoshi coins by block height',src:'blockchain.info',
+    sub:'BTC mined per 2,500-block bucket — untouched vs moved. The moved share is a sliver (32 of 21,953 coinbases).'});
+  const pTop=panel(document.getElementById('p7grid'),{title:'Biggest tracked BTC holders',src:'blockchain.info',
+    sub:'Live balances of attributed whale addresses, Satoshi\'s Patoshi total included for scale.'});
+
+  const satBody=document.getElementById('p7satbody'), famEl=document.getElementById('p7famous');
+  const prog=(msg,f)=>{ if(!satBody.isConnected) return;
+    satBody.innerHTML=`<div class="state">${esc(msg)}</div><div style="height:6px;background:var(--panel2);border-radius:3px;overflow:hidden">
+      <div style="height:100%;width:${(f*100).toFixed(1)}%;background:var(--acc)"></div></div>`; };
+  let S=null;
+  const drawSat=()=>{
+    if(!S) return;
+    const fresh=S.moved.filter(m=>m.isNew);
+    tSat(btcf(S.total),`${btcf(S.mined)} mined · ${(S.total/21e6*100).toFixed(2)}% of 21M`);
+    tSatUsd(usd(px.btc?S.total*px.btc:null),px.btc?'at '+price(px.btc):'');
+    tUntouched(`${S.unspent.toLocaleString('en-US')} / ${S.n.toLocaleString('en-US')}`,
+      `${(S.unspent/S.n*100).toFixed(2)}% never moved`);
+    tAlert(fresh.length?String(fresh.length):'None',fresh.length?'NEW addresses spent — check below':'since '+PATOSHI_BASELINE_DATE+' baseline',
+      fresh.length?'down':'up');
+    document.getElementById('p7scanstamp').textContent='scanned '+hhmm(S.t)+' · cached 6h';
+    satBody.innerHTML=`${fresh.length?`<div class="note" style="color:var(--down);font-weight:600"><span>&#9888;</span>
+        <span>${fresh.length} Patoshi address${fresh.length>1?'es':''} moved coins after the ${PATOSHI_BASELINE_DATE} baseline.</span></div>`:''}
+      <div class="tw" style="max-height:320px"><table><thead><tr><th>Block</th><th>Address</th><th>Spent BTC</th><th>Balance now</th><th>Txs</th><th>Status</th></tr></thead><tbody>
+      ${S.moved.sort((a,b)=>(b.isNew-a.isNew)||(a.h-b.h)).map(m=>`<tr><td>#${m.h}</td>
+        <td style="text-align:left"><a href="https://mempool.space/address/${m.a}" target="_blank" rel="noopener" style="font-family:var(--mono)">${short(m.a)}</a></td>
+        <td>${btcf(m.spent)}</td><td>${btcf(m.bal)}</td><td>${m.n}</td>
+        <td>${m.isNew?'<span class="pill" style="color:var(--down);border-color:var(--down)">NEW</span>':'<span class="pill">baseline</span>'}${m.h===9?' <span class="pill">Hal Finney tx</span>':''}</td></tr>`).join('')}
+      </tbody></table></div>`;
+    fill(pBuck,async p=>{
+      const d=S.buckets.flatMap(b=>[{h:b.h,k:'Untouched',v:b.still},{h:b.h,k:'Moved',v:b.gone}]);
+      return Plot.plot(plotBase(p.body,{height:230,
+        x:{label:null,tickFormat:v=>v%10000?'':(v/1000)+'k',type:'band',domain:S.buckets.map(b=>b.h)},
+        y:{grid:true,label:null,tickFormat:v=>cnt(v)},
+        color:{domain:['Untouched','Moved'],range:[css('--acc'),css('--down')],legend:true},
+        marks:[Plot.barY(d,{x:'h',y:'v',fill:'k',title:r=>`blocks ${r.h}–${r.h+2499}\n${r.k}: ${btcf(r.v)} BTC`}),Plot.ruleY([0])]}));
+    });
+  };
+  const runScan=f=>scanPatoshi(f,prog).then(v=>{ if(stale()) return; S=v; drawSat(); drawTop();})
+    .catch(e=>{ if(satBody.isConnected) satBody.innerHTML=`<div class="state err">Patoshi scan failed — ${esc(e.message||e)}</div>`;
+      [tSat,tSatUsd,tUntouched,tAlert].forEach(t=>t('—','scan failed')); pBuck.msg('—',true); });
+  document.getElementById('p7rescan').onclick=()=>runScan(true);
+
+  /* ---- BTC whale scaffolding (synchronous, before any await) ---- */
+  const btcEl=document.getElementById('p7btc'), movEl=document.getElementById('p7moves');
+  btcEl.innerHTML=`<div class="ph"><h3>BTC whales — attributed addresses</h3><span class="src">blockchain.info</span></div>
+    <p class="sub">Curated from public attribution (Arkham, exchange disclosures, court filings) — there is no free live BTC
+      rich list with labels. Balances are live. Robinhood never confirmed its address.</p><div class="tw" id="p7btctw"><div class="skel"></div></div>`;
+  movEl.innerHTML=`<div class="ph"><h3>Latest movements — tracked BTC addresses</h3><span class="src">blockchain.info</span></div>
+    <p class="sub">Net change of ${WHALE_MIN_MOVE}+ BTC per address in the last 100 transactions touching the list. Exchange cold wallets dominate — they rebalance several times a day.</p>
+    <div class="tw" id="p7movtw" style="max-height:420px"><div class="skel"></div></div>`;
+  const ethEl=document.getElementById('p7eth');
+  ethEl.innerHTML=`<div class="ph"><h3>ETH whales — top 100 addresses</h3><span class="src">Blockscout</span></div>
+    <p class="sub">Live rich list by ETH balance with Blockscout's public labels. <span class="pill">contract</span> rows are
+      protocols (staking deposit contract, WETH, L2 bridges), not holders. Your ETH watchlist entries are on top.</p>
+    <div class="tw" id="p7ethtw" style="max-height:560px"><div class="skel"></div></div>`;
+  const btcTw=document.getElementById('p7btctw'), movTw=document.getElementById('p7movtw'), ethTw=document.getElementById('p7ethtw');
+
+  try{ px=await loadSpot(force); }catch{}
+  if(stale()) return;
+  const satP=runScan(false);   /* not awaited: ~75s on a cold cache */
+  loadSatFamous(force).then(r=>{ if(!stale()) famEl.innerHTML=r.map(x=>
+    `<a href="https://mempool.space/address/${x.a}" target="_blank" rel="noopener">${esc(x.l)}</a>: ${btcf(x.b)} BTC (${x.n?.toLocaleString('en-US')} txs)`).join(' · ')
+    +' — balances are mostly later tributes; the genesis 50 BTC can never be spent.'; }).catch(()=>{});
+
+  /* ---- BTC whales ---- */
+  const mine=wl.filter(w=>w.c==='btc').map(w=>({a:w.a,l:w.l||'My address',k:'mine'}));
+  const list=[...BTC_WHALES,...mine.filter(m=>!BTC_WHALES.some(b=>b.a===m.a))];
+  const lab=new Map(list.map(x=>[x.a,x]));
+  let W=null;
+  function drawTop(){
+    if(!W) return;
+    fill(pTop,async p=>{
+      const d=list.filter(x=>x.k!=='satoshi').map(x=>({n:x.l,v:W.bal[x.a]?.b||0}));
+      if(S) d.push({n:'Satoshi (Patoshi, ~22k addrs)',v:S.total,sat:true});
+      d.sort((a,b)=>b.v-a.v);
+      return Plot.plot(plotBase(p.body,{height:d.length*24+30,marginLeft:isNarrow()?130:210,marginRight:62,
+        x:{grid:true,label:null,tickFormat:v=>cnt(v).replace('.0K','K').replace('.00M','M'),ticks:Math.max(2,Math.floor((cw(p.body)-(isNarrow()?190:270))/70))},
+        y:{label:null,domain:d.map(r=>r.n),tickFormat:s=>s.length>(isNarrow()?18:30)?s.slice(0,isNarrow()?17:29)+'…':s},
+        marks:[Plot.barX(d,{x:'v',y:'n',fill:r=>r.sat?css('--warn'):css('--acc2')}),
+          Plot.text(d,{x:'v',y:'n',text:r=>btcf(r.v),dx:4,textAnchor:'start',fill:css('--mut')}),Plot.ruleX([0])]}));
+    });
+  }
+  try{
+    W=await retrying(()=>loadBtcWhales(list,force));
+    if(stale()) return;
+    const rows=list.map(x=>({...x,...(W.bal[x.a]||{})})).sort((a,b)=>(b.b||0)-(a.b||0));
+    const sum=rows.filter(r=>r.k!=='satoshi').reduce((s,r)=>s+(r.b||0),0);
+    tBtcW(btcf(sum)+' BTC',`${rows.filter(r=>r.k!=='satoshi').length} addresses · ${usd(px.btc?sum*px.btc:null)}`);
+    const last=new Map(); for(const m of W.moves) if(!last.has(m.a)) last.set(m.a,m.t);
+    btcTw.innerHTML=`<table><thead><tr><th>Holder</th><th>Address</th><th>BTC</th><th>USD</th><th>% of 21M</th><th>Txs</th><th>Last move</th></tr></thead><tbody>
+      ${rows.map(r=>`<tr><td><span class="sym">${esc(r.l)}</span> <span class="pill">${KIND_PILL[r.k]||r.k}</span></td>
+        <td style="text-align:left"><a href="https://mempool.space/address/${r.a}" target="_blank" rel="noopener" style="font-family:var(--mono)">${short(r.a)}</a></td>
+        <td><b>${btcf(r.b)}</b></td><td>${usd(px.btc&&r.b!=null?r.b*px.btc:null)}</td>
+        <td class="na">${r.b!=null?(r.b/21e6*100).toFixed(3)+'%':'—'}</td><td>${r.n?.toLocaleString('en-US')??'—'}</td>
+        <td class="na">${last.has(r.a)?ago(last.get(r.a)):'not recent'}</td></tr>`).join('')}</tbody></table>`;
+    movTw.innerHTML=W.moves.length?`<table><thead><tr><th>When</th><th>Holder</th><th>Net BTC</th><th>USD</th><th>Tx</th></tr></thead><tbody>
+      ${W.moves.map(m=>`<tr><td>${m.conf?ago(m.t):'<span class="pill">mempool</span>'}</td>
+        <td style="text-align:left">${esc(lab.get(m.a)?.l||short(m.a))}</td>
+        <td class="${cls(m.v)}">${m.v>0?'+':''}${btcf(m.v)}</td><td class="${cls(m.v)}">${usd(px.btc?m.v*px.btc:null)}</td>
+        <td><a href="https://mempool.space/tx/${m.h}" target="_blank" rel="noopener" style="font-family:var(--mono)">${m.h.slice(0,10)}…</a></td></tr>`).join('')}
+      </tbody></table>`:'<div class="state">No recent transactions.</div>';
+    drawTop();
+  }catch(e){
+    btcTw.innerHTML=`<div class="state err">Could not load — ${esc(e.message||e)}</div>`;
+    movTw.innerHTML='<div class="state err">—</div>'; pTop.msg('—',true); tBtcW('—','');
+  }
+
+  /* ---- ETH whales ---- */
+  if(stale()) return;
+  try{
+    const E=await retrying(()=>loadEthRich(force));
+    const ethPx=px.eth||E.rate;
+    const mineE=[];
+    for(const w of wl.filter(w=>w.c==='eth')){
+      try{ const o=await loadEthOne(w.a,force); mineE.push({...o,label:w.l||o.label,mine:true}); }
+      catch{ mineE.push({a:w.a,b:null,label:w.l,mine:true}); }
+    }
+    if(stale()) return;
+    const top=E.rows.reduce((s,r)=>s+r.b,0), eoa=E.rows.filter(r=>!r.contract).reduce((s,r)=>s+r.b,0);
+    tEthW(E.supply?(eoa/E.supply*100).toFixed(1)+'%':'—',`of supply · ${cnt(eoa)} ETH · ${(E.supply?top/E.supply*100:0).toFixed(0)}% with contracts`);
+    const rowsE=[...mineE,...E.rows];
+    ethTw.innerHTML=`<table><thead><tr><th>Holder</th><th>Address</th><th>ETH</th><th>USD</th><th>% supply</th><th>Txs</th></tr></thead><tbody>
+      ${rowsE.map((r,i)=>`<tr><td>${r.mine?'<span class="pill">watchlist</span> ':`<span class="rank">${i+1-mineE.length}</span>`}<span class="sym">${esc(r.label||'unlabeled')}</span>${r.contract?' <span class="pill">contract</span>':''}</td>
+        <td style="text-align:left"><a href="https://etherscan.io/address/${r.a}" target="_blank" rel="noopener" style="font-family:var(--mono)">${short(r.a)}</a></td>
+        <td><b>${btcf(r.b)}</b></td><td>${usd(ethPx&&r.b!=null?r.b*ethPx:null)}</td>
+        <td class="na">${E.supply&&r.b!=null?(r.b/E.supply*100).toFixed(2)+'%':'—'}</td><td>${r.n?.toLocaleString('en-US')??'—'}</td></tr>`).join('')}</tbody></table>`;
+  }catch(e){
+    ethTw.innerHTML=`<div class="state err">Could not load — ${esc(e.message||e)}</div>`; tEthW('—','');
+  }
+  await satP;
+}
+function wlAdd(){
+  const a=document.getElementById('wlA').value.trim(), l=document.getElementById('wlL').value.trim();
+  const c=chainOf(a);
+  if(!c){ alert('Not a valid BTC or ETH address.'); return; }
+  const wl=wlGet(); if(wl.some(w=>w.a.toLowerCase()===a.toLowerCase())) return;
+  wl.push({a,l,c}); wlSet(wl); page7(false);
+}
+function wlDel(i){ const wl=wlGet(); wl.splice(i,1); wlSet(wl); page7(false); }
+
+/* ============================================================
    quote tier — fast price refresh, independent of the full reload
    ============================================================ */
 /* A full refresh is expensive and CoinGecko-bound: five calls, queued 1.2s
@@ -1854,12 +2252,13 @@ async function boot(force){
   booting=true;
   const b=document.getElementById('refresh'); b.disabled=true; b.textContent='…';
   if(force){ mem.clear();
-    try{ Object.keys(localStorage).filter(k=>k.startsWith(CK)&&k!==CK+'universe'&&k!==CK+'revenue100'&&k!==CK+'valbase'&&k!==CK+'nvm')
+    try{ Object.keys(localStorage).filter(k=>k.startsWith(CK)&&k!==CK+'universe'&&k!==CK+'revenue100'&&k!==CK+'valbase'&&k!==CK+'nvm'&&k!==CK+'patoshi')
       .forEach(k=>localStorage.removeItem(k)); }catch{} }
   try{ await Promise.all([page1(force),page2(force),page3(force),page4(force),
                            /* revenue is daily data on a 1h TTL and a 5MB fetch,
                               so a forced refresh does not refetch it */
-                           p5done?page5(false):null, p6done?page6(force):null]); }
+                           p5done?page5(false):null, p6done?page6(force):null,
+                           p7done?page7(force):null]); }
   finally{
     booting=false; lastBoot=Date.now(); lastQuote=Date.now();
     b.disabled=false; b.textContent='Refresh';
