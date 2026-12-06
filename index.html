@@ -1932,7 +1932,7 @@ function scanPatoshi(force,onProg){
 }
 
 /* ---- BTC whales: balances + recent transactions, one call ---- */
-const loadBtcWhales=(list,f)=>cache('btcwh:'+list.map(x=>x.a.slice(-5)).join(''),async()=>{
+const loadBtcWhales=(list,f)=>cache('btcwh2:'+list.map(x=>x.a.slice(-5)).join(''),async()=>{
   const d=await jget(`${BCI}/multiaddr?cors=true&n=100&active=${list.map(x=>x.a).join('|')}`,{timeout:60000});
   const bal=Object.fromEntries((d.addresses||[]).map(a=>[a.address,{b:a.final_balance/1e8,n:a.n_tx,
     rx:a.total_received/1e8,tx:a.total_sent/1e8}]));
@@ -1941,9 +1941,12 @@ const loadBtcWhales=(list,f)=>cache('btcwh:'+list.map(x=>x.a.slice(-5)).join('')
     const net=new Map();
     for(const i of t.inputs||[]){ const a=i.prev_out?.addr; if(mine.has(a)) net.set(a,(net.get(a)||0)-i.prev_out.value); }
     for(const o of t.out||[]){ if(mine.has(o.addr)) net.set(o.addr,(net.get(o.addr)||0)+o.value); }
-    for(const [a,v] of net) if(Math.abs(v)>=WHALE_MIN_MOVE*1e8) moves.push({a,v:v/1e8,t:(t.time||0)*1000,h:t.hash,conf:t.block_height!=null});
+    for(const [a,v] of net) if(v) moves.push({a,v:v/1e8,t:(t.time||0)*1000,h:t.hash,conf:t.block_height!=null});
   }
-  return {bal,moves:moves.sort((a,b)=>b.t-a.t)};
+  /* oldest confirmed tx in the 100-tx window: if it is newer than 24h ago,
+     the window does not cover the whole day and the 24h net is partial */
+  const ts=(d.txs||[]).filter(t=>t.block_height!=null&&t.time).map(t=>t.time*1000);
+  return {bal,moves:moves.sort((a,b)=>b.t-a.t),oldest:ts.length?Math.min(...ts):null,full:(d.txs||[]).length<100};
 },f,5*60*1000);
 
 /* ---- ETH whales: Blockscout rich list (2 pages of 50) ---- */
@@ -1993,6 +1996,7 @@ async function page7(force){
     <div class="grid" id="p7grid" style="margin-top:12px"></div>
     <div class="panel wide" id="p7btc" style="margin-top:12px"></div>
     <div class="panel wide" id="p7moves" style="margin-top:12px"></div>
+    <div class="grid" id="p7netwrap" style="margin-top:12px"></div>
     <div class="panel wide" id="p7eth" style="margin-top:12px"></div>
     <div class="panel wide" id="p7wl" style="margin-top:12px"></div>`;
   const tiles=document.getElementById('p7tiles');
@@ -2086,6 +2090,8 @@ async function page7(force){
     <p class="sub">Live rich list by ETH balance with Blockscout's public labels. <span class="pill">contract</span> rows are
       protocols (staking deposit contract, WETH, L2 bridges), not holders. Your ETH watchlist entries are on top.</p>
     <div class="tw" id="p7ethtw" style="max-height:560px"><div class="skel"></div></div>`;
+  const pNet=panel(document.getElementById('p7netwrap'),{wide:true,title:'Net movement, last 24h — tracked BTC whales',
+    src:'blockchain.info',sub:'Inflows minus outflows per address over the last 24 hours, every transaction counted (no size filter). Green = accumulating, red = sending out.'});
   const btcTw=document.getElementById('p7btctw'), movTw=document.getElementById('p7movtw'), ethTw=document.getElementById('p7ethtw');
 
   try{ px=await loadSpot(force); }catch{}
@@ -2126,14 +2132,41 @@ async function page7(force){
         <td><b>${btcf(r.b)}</b></td><td>${usd(px.btc&&r.b!=null?r.b*px.btc:null)}</td>
         <td class="na">${r.b!=null?(r.b/21e6*100).toFixed(3)+'%':'—'}</td><td>${r.n?.toLocaleString('en-US')??'—'}</td>
         <td class="na">${last.has(r.a)?ago(last.get(r.a)):'not recent'}</td></tr>`).join('')}</tbody></table>`;
-    movTw.innerHTML=W.moves.length?`<table><thead><tr><th>When</th><th>Holder</th><th>Net BTC</th><th>USD</th><th>Tx</th></tr></thead><tbody>
-      ${W.moves.map(m=>`<tr><td>${m.conf?ago(m.t):'<span class="pill">mempool</span>'}</td>
+    const feed=W.moves.filter(m=>Math.abs(m.v)>=WHALE_MIN_MOVE);
+    movTw.innerHTML=feed.length?`<table><thead><tr><th>When</th><th>Holder</th><th>Net BTC</th><th>USD</th><th>Tx</th></tr></thead><tbody>
+      ${feed.map(m=>`<tr><td>${m.conf?ago(m.t):'<span class="pill">mempool</span>'}</td>
         <td style="text-align:left">${esc(lab.get(m.a)?.l||short(m.a))}</td>
         <td class="${cls(m.v)}">${m.v>0?'+':''}${btcf(m.v)}</td><td class="${cls(m.v)}">${usd(px.btc?m.v*px.btc:null)}</td>
         <td><a href="https://mempool.space/tx/${m.h}" target="_blank" rel="noopener" style="font-family:var(--mono)">${m.h.slice(0,10)}…</a></td></tr>`).join('')}
       </tbody></table>`:'<div class="state">No recent transactions.</div>';
     drawTop();
+    const since=Date.now()-24*HOUR;
+    const net24=list.map(x=>({k:x.l,v:W.moves.filter(m=>m.a===x.a&&m.t>=since).reduce((s,m)=>s+m.v,0)}))
+      .sort((a,b)=>b.v-a.v);
+    const tot=net24.reduce((s,r)=>s+r.v,0);
+    /* own plot instead of barSigned: value labels on a bar that reaches the
+       axis would sit on top of the holder names, so the x domain is padded on
+       both sides to keep every label inside the plot area */
+    fill(pNet,async p=>{
+      const f=v=>(v>0?'+':'')+btcf(v)+' BTC';
+      const lo=Math.min(0,...net24.map(r=>r.v)), hi=Math.max(0,...net24.map(r=>r.v)), span=(hi-lo)||1;
+      /* pad = room for one value label (~lp px) on each side, in data units */
+      const ml=isNarrow()?120:220, lp=isNarrow()?76:88, plotW=cw(p.body)-ml-12;
+      const pad=span*lp/Math.max(60,plotW-2*lp);
+      return Plot.plot(plotBase(p.body,{height:net24.length*(isNarrow()?28:26)+40,
+        marginLeft:ml,marginRight:12,
+        x:{domain:[lo-(lo<0?pad:0),hi+(hi>0?pad:span*.05)],grid:true,label:null,ticks:isNarrow()?3:6,
+           tickFormat:v=>(v>0?'+':'')+cnt(v)},
+        y:{label:null,domain:net24.map(r=>r.k),tickFormat:s=>s.length>(isNarrow()?17:32)?s.slice(0,isNarrow()?16:31)+'…':s},
+        marks:[Plot.barX(net24,{x:'v',y:'k',fill:r=>r.v>=0?C.up():C.down(),rx:3,title:r=>`${r.k}  ${f(r.v)}`}),
+          Plot.ruleX([0],{stroke:C.bd()}),
+          Plot.text(net24.filter(r=>r.v>=0),{x:'v',y:'k',text:r=>f(r.v),dx:6,textAnchor:'start',fill:css('--fg'),fontSize:isNarrow()?9:10}),
+          Plot.text(net24.filter(r=>r.v<0),{x:'v',y:'k',text:r=>f(r.v),dx:-6,textAnchor:'end',fill:css('--fg'),fontSize:isNarrow()?9:10})]}));
+    });
+    pNet.note(`Total net: ${tot>0?'+':''}${btcf(tot)} BTC (${usd(px.btc?tot*px.btc:null)}).`
+      +(!W.full&&W.oldest>since?` Partial: the API's last 100 transactions only reach back ${Math.round((Date.now()-W.oldest)/HOUR)}h, so earlier moves in the window are missing.`:''));
   }catch(e){
+    pNet.msg('—',true);
     btcTw.innerHTML=`<div class="state err">Could not load — ${esc(e.message||e)}</div>`;
     movTw.innerHTML='<div class="state err">—</div>'; pTop.msg('—',true); tBtcW('—','');
   }
