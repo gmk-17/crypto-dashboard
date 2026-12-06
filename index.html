@@ -2144,26 +2144,36 @@ async function page7(force){
     const net24=list.map(x=>({k:x.l,v:W.moves.filter(m=>m.a===x.a&&m.t>=since).reduce((s,m)=>s+m.v,0)}))
       .sort((a,b)=>b.v-a.v);
     const tot=net24.reduce((s,r)=>s+r.v,0);
-    /* own plot instead of barSigned: value labels on a bar that reaches the
-       axis would sit on top of the holder names, so the x domain is padded on
-       both sides to keep every label inside the plot area */
+    /* Vertical bars, wallets on the x axis. Each bar carries two lines: net
+       BTC and its USDT value (BTCUSDT spot). The y domain is padded by the
+       height of that label block so labels never leave the plot area. On a
+       phone the chart keeps a minimum width and scrolls sideways (.chart is
+       overflow-x:auto) instead of crushing seven wallet names together. */
+    const usdt=v=>v==null||!isFinite(v)?'—':Math.abs(v)<0.5?'0 USDT':(v>0?'+':v<0?'−':'')+usd(Math.abs(v)).slice(1)+' USDT';
+    const btcs=v=>(v>0?'+':v<0?'−':'')+btcf(Math.abs(v))+' BTC';
+    const wrap=(t,n)=>{const w=t.split(' '),out=[];let line='';
+      for(const x of w){ if((line+' '+x).trim().length>n&&line){out.push(line);line=x;} else line=(line+' '+x).trim(); }
+      if(line) out.push(line); return out.slice(0,3).join('\n');};
     fill(pNet,async p=>{
-      const f=v=>(v>0?'+':'')+btcf(v)+' BTC';
+      const lab=r=>btcs(r.v)+'\n'+(px.btc?usdt(r.v*px.btc):'');
       const lo=Math.min(0,...net24.map(r=>r.v)), hi=Math.max(0,...net24.map(r=>r.v)), span=(hi-lo)||1;
-      /* pad = room for one value label (~lp px) on each side, in data units */
-      const ml=isNarrow()?120:220, lp=isNarrow()?76:88, plotW=cw(p.body)-ml-12;
-      const pad=span*lp/Math.max(60,plotW-2*lp);
-      return Plot.plot(plotBase(p.body,{height:net24.length*(isNarrow()?28:26)+40,
-        marginLeft:ml,marginRight:12,
-        x:{domain:[lo-(lo<0?pad:0),hi+(hi>0?pad:span*.05)],grid:true,label:null,ticks:isNarrow()?3:6,
-           tickFormat:v=>(v>0?'+':'')+cnt(v)},
-        y:{label:null,domain:net24.map(r=>r.k),tickFormat:s=>s.length>(isNarrow()?17:32)?s.slice(0,isNarrow()?16:31)+'…':s},
-        marks:[Plot.barX(net24,{x:'v',y:'k',fill:r=>r.v>=0?C.up():C.down(),rx:3,title:r=>`${r.k}  ${f(r.v)}`}),
-          Plot.ruleX([0],{stroke:C.bd()}),
-          Plot.text(net24.filter(r=>r.v>=0),{x:'v',y:'k',text:r=>f(r.v),dx:6,textAnchor:'start',fill:css('--fg'),fontSize:isNarrow()?9:10}),
-          Plot.text(net24.filter(r=>r.v<0),{x:'v',y:'k',text:r=>f(r.v),dx:-6,textAnchor:'end',fill:css('--fg'),fontSize:isNarrow()?9:10})]}));
+      const H=isNarrow()?330:340, mt=12, mb=isNarrow()?58:50, lp=34;
+      const pad=span*lp/Math.max(60,H-mt-mb-2*lp);
+      const svg=Plot.plot(plotBase(p.body,{width:Math.max(cw(p.body),560),height:H,marginTop:mt,marginBottom:mb,
+        marginLeft:isNarrow()?50:62,
+        y:{domain:[lo-(lo<0?pad:0),hi+(hi>0?pad:span*.05)],grid:true,label:null,ticks:5,
+           tickFormat:v=>(v>0?'+':v<0?'−':'')+cnt(Math.abs(v))},
+        x:{label:null,domain:net24.map(r=>r.k),padding:.25,tickSize:0,tickPadding:8,
+           tickFormat:t=>wrap(t,isNarrow()?11:14)},
+        marks:[Plot.barY(net24,{x:'k',y:'v',fill:r=>r.v>=0?C.up():C.down(),rx:3,
+            title:r=>`${r.k}\n${btcs(r.v)}${px.btc?'\n'+usdt(r.v*px.btc):''}`}),
+          Plot.ruleY([0],{stroke:C.bd()}),
+          Plot.text(net24.filter(r=>r.v>=0),{x:'k',y:'v',text:lab,dy:-6,lineAnchor:'bottom',fill:css('--fg'),fontSize:isNarrow()?9.5:10.5}),
+          Plot.text(net24.filter(r=>r.v<0),{x:'k',y:'v',text:lab,dy:6,lineAnchor:'top',fill:css('--fg'),fontSize:isNarrow()?9.5:10.5})]}));
+      svg.style.maxWidth='none';   /* .chart svg caps at 100%: scroll, don't shrink */
+      return svg;
     });
-    pNet.note(`Total net: ${tot>0?'+':''}${btcf(tot)} BTC (${usd(px.btc?tot*px.btc:null)}).`
+    pNet.note(`Total net: ${btcs(tot)} (${px.btc?usdt(tot*px.btc):'—'}).`
       +(!W.full&&W.oldest>since?` Partial: the API's last 100 transactions only reach back ${Math.round((Date.now()-W.oldest)/HOUR)}h, so earlier moves in the window are missing.`:''));
   }catch(e){
     pNet.msg('—',true);
