@@ -149,7 +149,7 @@ const CACHE_VER=5, CK='cdc'+CACHE_VER+':';
 const mem=new Map();
 /* drop caches written by any earlier version, plus the legacy un-versioned
    cd: cache keys. cd:dune / cd:duneq / cd:page are settings, not cache. */
-const KEEP=new Set(['cd:dune','cd:duneq','cd:page','cd:whales']);
+const KEEP=new Set(['cd:dune','cd:duneq','cd:page','cd:whales','cd:bigmin']);
 try{ Object.keys(localStorage)
   .filter(k=>(/^cdc\d+:/.test(k)&&!k.startsWith(CK))
           || (k.startsWith('cd:')&&!KEEP.has(k)))
@@ -1983,6 +1983,116 @@ const ago=t=>{const s=(Date.now()-t)/1000; return s<3600?Math.max(1,Math.round(s
   :s<86400?Math.round(s/3600)+'h ago':Math.round(s/86400)+'d ago';};
 const KIND_PILL={exchange:'exchange',company:'company',dormant:'dormant',government:'government',satoshi:'satoshi',mine:'watchlist'};
 
+/* ---- whole-chain large BTC transactions + dormant coins waking up ----
+   No free API lists "big transactions", so blocks are scanned one by one:
+   mempool's /v1/block/:hash/summary (~270KB gzip) gives every tx's total
+   output value; only txs >= BIG_MIN BTC are then fetched in full (/tx/:id,
+   with prevouts) to compute what actually LEFT the input addresses (change
+   back to an input address does not count), and the age of the coins spent:
+   /tx/:prev/status of the two largest previous transactions funding it.
+   Coins unmoved for DORMANT_Y+ years are "dormant" — that is how whale wallets
+   that rarely move are caught without needing a list of them: the moment
+   any of them spends, its old coins show up here.
+   Results (big txs only) are kept per block in localStorage for 26h and
+   survive a forced refresh. First visit scans the last 6 blocks (~1h); every
+   refresh adds the blocks mined since; "Scan last 24h" backfills ~144 blocks.
+   mempool.space is primary; mempool.emzy.de (same software) is the fallback. */
+const MP_HOSTS=['https://mempool.space/api','https://mempool.emzy.de/api'];
+let mpHost=0;
+async function mget(path,timeout=15000){
+  let last;
+  for(let k=0;k<MP_HOSTS.length;k++){
+    const h=(mpHost+k)%MP_HOSTS.length;
+    for(let a=0;a<2;a++){
+      try{ const r=await jfetch(MP_HOSTS[h]+path,{timeout}); mpHost=h; return r; }
+      /* retry the same host only on 429/5xx; a timeout or network error
+         moves straight to the next host (a hung host would cost 2x timeout) */
+      catch(e){ last=e; if(!/HTTP (429|5\d\d)/.test(e.message||'')) break; await sleep(1500); }
+    }
+  }
+  throw last;
+}
+async function pool(items,n,fn){
+  let i=0;
+  await Promise.all(Array.from({length:Math.min(n,items.length)},async()=>{
+    while(i<items.length){ const k=i++; await fn(items[k],k); }
+  }));
+}
+const BIG_MIN=250, DORMANT_Y=2, ANCIENT_Y=10, BIG_KEY=CK+'bigtx', BIG_KEEP=26*HOUR, BIG_FIRST=6;
+const YEAR=365.25*86400;
+const bigLoad=()=>{try{return JSON.parse(localStorage.getItem(BIG_KEY)||'null')||{blocks:{}}}catch{return{blocks:{}}}};
+function bigSave(S){
+  const cut=Date.now()/1000-BIG_KEEP/1000;
+  for(const [id,b] of Object.entries(S.blocks)) if(b.t<cut) delete S.blocks[id];
+  try{ localStorage.setItem(BIG_KEY,JSON.stringify(S)); }catch{}
+}
+const PREV_T=new Map();
+async function prevTime(txid){
+  if(PREV_T.has(txid)) return PREV_T.get(txid);
+  const s=await mget(`/tx/${txid}/status`);
+  const v=s.confirmed?s.block_time:Math.floor(Date.now()/1000);
+  PREV_T.set(txid,v); return v;
+}
+const r4=v=>Math.round(v*1e4)/1e4;
+async function scanBlock(b){
+  const sum=await mget(`/v1/block/${b.id}/summary`,60000);
+  const cand=sum.slice(1).filter(x=>x.value>=BIG_MIN*1e8);     /* [0] is the coinbase */
+  const big=[];
+  await pool(cand,3,async x=>{
+    const t=await mget('/tx/'+x.txid);
+    const ins=t.vin.map(v=>({a:v.prevout?.scriptpubkey_address||null,v:(v.prevout?.value||0)/1e8,tx:v.txid}));
+    const ia=new Set(ins.map(i=>i.a).filter(Boolean));
+    const outs=t.vout.map(o=>({a:o.scriptpubkey_address||null,v:o.value/1e8}));
+    const inT=ins.reduce((s,i)=>s+i.v,0), outT=outs.reduce((s,o)=>s+o.v,0);
+    const moved=outs.filter(o=>!o.a||!ia.has(o.a)).reduce((s,o)=>s+o.v,0);
+    const byTx=new Map(); for(const i of ins) byTx.set(i.tx,(byTx.get(i.tx)||0)+i.v);
+    let oldest=null, dormant=0, checked=0;
+    for(const [ptx,val] of [...byTx.entries()].sort((p,q)=>q[1]-p[1]).slice(0,2)){
+      const bt=await prevTime(ptx); checked+=val;
+      if(oldest==null||bt<oldest) oldest=bt;
+      if(b.timestamp-bt>=DORMANT_Y*YEAR) dormant+=val;
+    }
+    if(moved<BIG_MIN&&dormant<BIG_MIN) return;
+    const agg=arr=>{const m=new Map(); for(const z of arr) if(z.a) m.set(z.a,(m.get(z.a)||0)+z.v);
+      return [...m.entries()].sort((p,q)=>q[1]-p[1]);};
+    const fromA=agg(ins), toA=agg(outs.filter(o=>o.a&&!ia.has(o.a)));
+    big.push({id:t.txid, total:r4(outT), moved:r4(moved), nin:ins.length,
+      from:fromA.slice(0,2).map(([a,v])=>[a,r4(v)]), nfrom:fromA.length,
+      to:toA.slice(0,2).map(([a,v])=>[a,r4(v)]), nto:toA.length,
+      oldest, dormant:r4(dormant), cov:inT?r4(checked/inT):0});
+  });
+  return {h:b.height,t:b.timestamp,n:sum.length,big};
+}
+let BIG_RUN=null;
+function bigRun(backfillH,onProg){
+  if(BIG_RUN) return BIG_RUN;
+  BIG_RUN=(async()=>{
+    const S=bigLoad();
+    const first=!Object.keys(S.blocks).length, now=Date.now()/1000;
+    const since=backfillH?now-backfillH*3600:now-BIG_KEEP/1000;
+    let list=await mget('/v1/blocks');
+    while(backfillH&&list.length&&list[list.length-1].timestamp>since){
+      const more=await mget('/v1/blocks/'+(list[list.length-1].height-1));
+      if(!more.length) break; list=list.concat(more);
+    }
+    const want=[];
+    for(const b of list){
+      if(S.blocks[b.id]||b.timestamp<since) continue;
+      if(first&&!backfillH&&want.length>=BIG_FIRST) break;
+      want.push(b);
+    }
+    for(let i=0;i<want.length;i++){
+      onProg?.(`Scanning block ${want[i].height.toLocaleString('en-US')} (${i+1} of ${want.length})…`,i/want.length,i?S:null);
+      S.blocks[want[i].id]=await scanBlock(want[i]);
+      bigSave(S);
+    }
+    return S;
+  })().finally(()=>{BIG_RUN=null;});
+  return BIG_RUN;
+}
+const agef=s=>s==null?'—':s>=YEAR?(s/YEAR).toFixed(1)+'y':s>=86400?Math.round(s/86400)+'d':Math.max(1,Math.round(s/3600))+'h';
+const bigMinGet=()=>{try{return +localStorage.getItem('cd:bigmin')||BIG_MIN}catch{return BIG_MIN}};
+
 let p7done=false, P7TOK=0;
 function page7Lazy(){ if(!p7done){ p7done=true; page7(false); } }
 
@@ -1997,6 +2107,7 @@ async function page7(force){
     <div class="panel wide" id="p7btc" style="margin-top:12px"></div>
     <div class="panel wide" id="p7moves" style="margin-top:12px"></div>
     <div class="grid" id="p7netwrap" style="margin-top:12px"></div>
+    <div class="panel wide" id="p7big" style="margin-top:12px"></div>
     <div class="panel wide" id="p7eth" style="margin-top:12px"></div>
     <div class="panel wide" id="p7wl" style="margin-top:12px"></div>`;
   const tiles=document.getElementById('p7tiles');
@@ -2007,7 +2118,8 @@ async function page7(force){
       const se=e.querySelector('.s'); se.textContent=sub||''; se.className='s '+(c||'');};};
   const tSat=slot('Satoshi (Patoshi) BTC'), tSatUsd=slot('Satoshi stash, USD'),
         tUntouched=slot('Untouched coinbases'), tAlert=slot('New Satoshi moves'),
-        tBtcW=slot('Tracked BTC whales'), tEthW=slot('ETH top 100, ex-contracts');
+        tBtcW=slot('Tracked BTC whales'), tEthW=slot('ETH top 100, ex-contracts'),
+        tBig=slot('Large BTC txs (scanned)'), tDorm=slot('Dormant BTC woken');
 
   /* ---- watchlist editor ---- */
   const wl=wlGet();
@@ -2092,10 +2204,73 @@ async function page7(force){
     <div class="tw" id="p7ethtw" style="max-height:560px"><div class="skel"></div></div>`;
   const pNet=panel(document.getElementById('p7netwrap'),{wide:true,title:'Net movement, last 24h — tracked BTC whales',
     src:'blockchain.info',sub:'Inflows minus outflows per address over the last 24 hours, every transaction counted (no size filter). Green = accumulating, red = sending out.'});
+  const bigEl=document.getElementById('p7big');
+  const bmin=bigMinGet();
+  bigEl.innerHTML=`<div class="ph"><h3>Large BTC transactions — whole chain</h3><span class="src">mempool.space</span></div>
+    <p class="sub">Every confirmed transaction moving ${BIG_MIN}+ BTC, found by scanning each block. <b>Moved</b> excludes change
+      returned to an input address, so a wallet consolidating into itself shows ~0. <b>Coin age</b> is when the largest coins
+      spent last moved. <span class="pill" style="color:var(--down);border-color:var(--down)">dormant</span> = ${BIG_MIN}+ BTC of
+      coins untouched for ${DORMANT_Y}+ years — whale wallets that rarely move show up here the moment they spend, no list needed.
+      Confirmed blocks only (~10 min behind the mempool).</p>
+    <div class="frm" style="align-items:center">
+      <label style="font-size:11px;color:var(--mut)">Show ≥
+        <select id="p7bigmin" style="font:inherit;font-size:12px;padding:4px 6px;border-radius:6px;border:1px solid var(--bd);background:var(--bg);color:var(--fg)">
+          ${[250,500,1000,5000].map(v=>`<option value="${v}"${v===bmin?' selected':''}>${v.toLocaleString('en-US')} BTC</option>`).join('')}</select></label>
+      <button class="btn" id="p7bigfill">Scan last 24h</button>
+      <span id="p7bigcov" style="font-size:11px;color:var(--dim)"></span></div>
+    <div id="p7bigalert"></div>
+    <div class="tw" id="p7bigtw" style="max-height:520px"><div class="skel"></div></div>`;
   const btcTw=document.getElementById('p7btctw'), movTw=document.getElementById('p7movtw'), ethTw=document.getElementById('p7ethtw');
 
   try{ px=await loadSpot(force); }catch{}
   if(stale()) return;
+  const bigTw=document.getElementById('p7bigtw'), bigCov=document.getElementById('p7bigcov'), bigAl=document.getElementById('p7bigalert');
+  let BIGS=null;
+  /* the table fills in block by block during a long scan, not only at the end */
+  const bigProg=(m,f,S)=>{ if(stale()) return; if(S){ BIGS=S; drawBig(); } bigCov.textContent=m; };
+  const drawBig=()=>{
+    if(!BIGS||stale()) return;
+    const thr=bigMinGet(), now=Date.now()/1000;
+    const blocks=Object.values(BIGS.blocks).sort((a,b)=>b.h-a.h);
+    if(!blocks.length){ bigTw.innerHTML='<div class="state">No blocks scanned yet.</div>'; return; }
+    const hi=blocks[0].h, lo=blocks[blocks.length-1].h, gaps=(hi-lo+1)-blocks.length;
+    const hrs=(now-blocks[blocks.length-1].t)/3600;
+    bigCov.textContent=`${blocks.length} blocks scanned (#${lo.toLocaleString('en-US')}–#${hi.toLocaleString('en-US')}), last ${hrs<1.5?Math.round(hrs*60)+' min':Math.round(hrs)+'h'}`
+      +(gaps?` · ${gaps} block${gaps>1?'s':''} missing in between`:'');
+    const rows=blocks.flatMap(b=>b.big.map(x=>({...x,h:b.h,t:b.t})))
+      .filter(x=>x.moved>=thr||x.dormant>=thr).sort((a,b)=>b.t-a.t||b.moved-a.moved);
+    const all=blocks.flatMap(b=>b.big.map(x=>({...x,h:b.h,t:b.t}))), dorm=all.filter(x=>x.dormant>=BIG_MIN);
+    const movedSum=all.filter(x=>x.moved>=BIG_MIN).reduce((s,x)=>s+x.moved,0);
+    tBig(String(all.filter(x=>x.moved>=BIG_MIN).length),`${btcf(movedSum)} BTC moved · last ${Math.round(hrs)||'<1'}h`);
+    tDorm(dorm.length?btcf(dorm.reduce((s,x)=>s+x.dormant,0))+' BTC':'None',
+      dorm.length?`${dorm.length} tx · coins ${DORMANT_Y}y+ old`:`no ${DORMANT_Y}y+ coins moved in scanned blocks`,dorm.length?'down':'up');
+    const who=a=>{const k=lab.get(a); return k?`<b>${esc(k.l)}</b>`:`<a href="https://mempool.space/address/${a}" target="_blank" rel="noopener" style="font-family:var(--mono)">${short(a)}</a>`;};
+    const side=(arr,n)=>arr.length?arr.map(([a,v])=>`${who(a)} <span class="na">${btcf(v)}</span>`).join('<br>')+(n>arr.length?`<br><span class="na">+${n-arr.length} more</span>`:''):'<span class="na">same addresses</span>';
+    /* biggest first, top 6; a known holder is named (Binance rotating its
+       2021-era cold-wallet coins also counts as dormant coins moving) */
+    const dTop=[...dorm].sort((a,b)=>b.dormant-a.dormant);
+    const whoTxt=x=>{const k=x.from[0]&&lab.get(x.from[0][0]); return k?esc(k.l):'unlabeled';};
+    bigAl.innerHTML=dorm.length?`<div class="note" style="color:var(--down);margin:0 0 10px;line-height:1.6"><span>&#9888;</span><span>
+      <b>Dormant coins moved (${dorm.length}):</b> ${dTop.slice(0,6).map(x=>`<a href="https://mempool.space/tx/${x.id}" target="_blank" rel="noopener" style="color:inherit"><b>${btcf(x.dormant)} BTC</b></a>
+        idle ${agef(x.t-x.oldest)} · ${whoTxt(x)}`).join(' &nbsp;·&nbsp; ')}${dorm.length>6?` &nbsp;·&nbsp; +${dorm.length-6} more in the table`:''}</span></div>`:'';
+    bigTw.innerHTML=rows.length?`<table><thead><tr><th>When</th><th>Block</th><th>Moved BTC</th><th>USDT</th><th>Coin age</th><th style="text-align:left">From</th><th style="text-align:left">To</th><th>Tx</th></tr></thead><tbody>
+      ${rows.map(x=>{const age=x.oldest!=null?x.t-x.oldest:null;
+        const flag=x.dormant>=BIG_MIN?`<span class="pill" style="color:var(--down);border-color:var(--down)">${age>=ANCIENT_Y*YEAR?'ancient':'dormant'}</span>`
+          :x.moved<BIG_MIN?'<span class="pill">consolidation</span>':'';
+        return `<tr><td>${ago(x.t*1000)}</td><td class="na">#${x.h.toLocaleString('en-US')}</td>
+        <td><b>${btcf(x.moved)}</b></td><td>${px.btc?usd(x.moved*px.btc).slice(1)+' USDT':'—'}</td>
+        <td>${agef(age)} ${flag}</td>
+        <td style="text-align:left;font-size:11.5px;line-height:1.5">${side(x.from,x.nfrom)}</td>
+        <td style="text-align:left;font-size:11.5px;line-height:1.5">${side(x.to,x.nto)}</td>
+        <td><a href="https://mempool.space/tx/${x.id}" target="_blank" rel="noopener" style="font-family:var(--mono)">${x.id.slice(0,8)}…</a></td></tr>`;}).join('')}
+      </tbody></table>`:`<div class="state">No transaction of ${thr.toLocaleString('en-US')}+ BTC in the scanned blocks.</div>`;
+  };
+  const bigGo=h=>bigRun(h,bigProg).then(v=>{BIGS=v; drawBig();})
+    .catch(e=>{ if(stale()) return; BIGS=bigLoad(); drawBig();
+      bigCov.textContent='Scan stopped — '+(e.message||e)+(Object.keys(BIGS.blocks).length?' (showing what was scanned)':''); });
+  document.getElementById('p7bigmin').onchange=e=>{ try{localStorage.setItem('cd:bigmin',e.target.value)}catch{} drawBig(); };
+  document.getElementById('p7bigfill').onclick=()=>bigGo(24);
+  bigGo(0);
   const satP=runScan(false);   /* not awaited: ~75s on a cold cache */
   loadSatFamous(force).then(r=>{ if(!stale()) famEl.innerHTML=r.map(x=>
     `<a href="https://mempool.space/address/${x.a}" target="_blank" rel="noopener">${esc(x.l)}</a>: ${btcf(x.b)} BTC (${x.n?.toLocaleString('en-US')} txs)`).join(' · ')
@@ -2295,7 +2470,7 @@ async function boot(force){
   booting=true;
   const b=document.getElementById('refresh'); b.disabled=true; b.textContent='…';
   if(force){ mem.clear();
-    try{ Object.keys(localStorage).filter(k=>k.startsWith(CK)&&k!==CK+'universe'&&k!==CK+'revenue100'&&k!==CK+'valbase'&&k!==CK+'nvm'&&k!==CK+'patoshi')
+    try{ Object.keys(localStorage).filter(k=>k.startsWith(CK)&&k!==CK+'universe'&&k!==CK+'revenue100'&&k!==CK+'valbase'&&k!==CK+'nvm'&&k!==CK+'patoshi'&&k!==CK+'bigtx')
       .forEach(k=>localStorage.removeItem(k)); }catch{} }
   try{ await Promise.all([page1(force),page2(force),page3(force),page4(force),
                            /* revenue is daily data on a 1h TTL and a 5MB fetch,
